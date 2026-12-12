@@ -30,6 +30,31 @@ API = "https://api.github.com"
 UPLOADS = "https://uploads.github.com"
 RAW_TAG = "raw-store"
 DATA_PREFIX = "data-"
+# Releases of the previous incremental pipeline (4-8 GB each).  They are
+# removed once a release of this pipeline is the published "latest".
+LEGACY_PREFIX = "politdata-data-"
+
+
+def releases_to_prune(releases: list[dict], *, keep: int, latest_tag: str | None) -> list[dict]:
+    """Old data releases to delete: all legacy ones and all but ``keep`` new ones.
+
+    Nothing is pruned unless the current "latest" is a release of this
+    pipeline, so a failed publish can never leave the repository without data.
+    """
+
+    if not latest_tag or not latest_tag.startswith(DATA_PREFIX):
+        return []
+    legacy = [item for item in releases if item["tag_name"].startswith(LEGACY_PREFIX)]
+    current = sorted(
+        (
+            item for item in releases
+            if item["tag_name"].startswith(DATA_PREFIX) and not item["draft"]
+            and item["tag_name"] != latest_tag
+        ),
+        key=lambda item: item["published_at"] or "",
+        reverse=True,
+    )
+    return legacy + (current[max(keep - 1, 0):] if keep else [])
 
 
 class GitHub:
@@ -211,17 +236,14 @@ class GitHub:
             raise
 
     def prune_data_releases(self, keep: int) -> list[str]:
-        releases = sorted(
-            (item for item in self.list_releases() if item["tag_name"].startswith(DATA_PREFIX) and not item["draft"]),
-            key=lambda item: item["published_at"] or "",
-            reverse=True,
+        latest = self.latest_release()
+        doomed = releases_to_prune(
+            self.list_releases(), keep=keep, latest_tag=latest["tag_name"] if latest else None
         )
-        removed = []
-        for release in releases[keep:]:
+        for release in doomed:
+            log.info("Deleting old release %s", release["tag_name"])
             self.delete_release(release)
-            removed.append(release["tag_name"])
-        return removed
-
+        return [release["tag_name"] for release in doomed]
 
 def write_json(path: Path, payload) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")

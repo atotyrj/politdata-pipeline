@@ -109,7 +109,7 @@ def cmd_publish(args):
     github = _github(args)
     release = github.publish_data(tag, outputs, body="\n".join(lines))
     print(f"Published {release['html_url']}")
-    if args.keep:
+    if args.keep >= 0:
         removed = github.prune_data_releases(args.keep)
         if removed:
             print(f"Removed old data releases: {', '.join(removed)}")
@@ -158,7 +158,9 @@ def main(argv=None):
 
     publish = add("publish", cmd_publish, workdir=True, repository=True)
     publish.add_argument("--tag")
-    publish.add_argument("--keep", type=int, default=8, help="data releases to keep (0 = keep all)")
+    publish.add_argument("--keep", type=int, default=8,
+                         help="data releases of this pipeline to keep, the new one included; "
+                              "legacy politdata-data-* releases are always removed (-1 = prune nothing)")
 
     args = parser.parse_args(argv)
     args.function(args)
