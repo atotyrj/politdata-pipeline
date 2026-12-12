@@ -1,0 +1,129 @@
+name: PolitData update
+
+on:
+  schedule:
+    - cron: "37 3 * * 1"
+      timezone: "Europe/Kyiv"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the build as the latest release if the QA gate passes
+        type: boolean
+        default: true
+      allow_drop:
+        description: Publish despite a data drop; write the reason here (leave empty normally)
+        type: string
+        default: ""
+      continuation:
+        description: Internal counter of automatic continuations
+        type: number
+        default: 0
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: politdata-writer
+  cancel-in-progress: false
+
+env:
+  GITHUB_TOKEN: ${{ github.token }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  ingest:
+    name: Download from PolitData
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      complete: ${{ steps.ingest.outputs.complete }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -e .
+
+      - name: Restore raw store
+        id: restore
+        run: politdata restore-raw --store data/raw-store
+
+      - name: Ingest (time-boxed, resumable)
+        id: ingest
+        run: politdata ingest --store data/raw-store --budget-minutes 290 --workers 6
+
+      - name: Save raw store (also after a failure)
+        if: ${{ always() && steps.restore.outcome == 'success' }}
+        run: politdata save-raw --store data/raw-store
+
+      - name: Continue in a new run if the cycle is not complete
+        if: ${{ steps.ingest.outputs.complete == 'false' }}
+        env:
+          CONTINUATION: ${{ inputs.continuation || 0 }}
+          PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+        run: |
+          if [ "$CONTINUATION" -ge 3 ]; then
+            echo "::warning::Ingest cycle still incomplete after 3 continuations; see the ingest log."
+            exit 0
+          fi
+          gh workflow run update.yml --ref "$GITHUB_REF_NAME" \
+            -f publish="$PUBLISH" -f continuation="$((CONTINUATION + 1))"
+
+  build:
+    name: Build, check and publish
+    needs: ingest
+    if: ${{ needs.ingest.outputs.complete == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -e .
+
+      - run: politdata restore-raw --store data/raw-store
+      - run: politdata build --store data/raw-store --workdir data/work
+
+      - name: QA gate
+        env:
+          ALLOW_DROP: ${{ inputs.allow_drop }}
+        run: politdata gate --workdir data/work ${ALLOW_DROP:+--allow-drop "$ALLOW_DROP"}
+
+      - name: Keep the build as a run artifact
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: build-outputs
+          path: data/work/build/outputs
+          retention-days: 14
+
+      - name: Publish
+        if: ${{ github.event_name == 'schedule' || inputs.publish }}
+        run: politdata publish --workdir data/work --keep 8
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          out = pathlib.Path("data/work/build/outputs")
+          summary = out / "build_summary.json"
+          qa = out / "qa_report.json"
+          if summary.exists():
+              s = json.loads(summary.read_text())
+              print(f"## PolitData build\n\nАналізованих звітів: {s['analysed_reports']}, організацій: {s['organizations']}\n")
+              print("| Файл | Рядків | Звітів | Сума платежів |\n|---|---:|---:|---:|")
+              for name, w in sorted(s["workbooks"].items()):
+                  print(f"| {name} | {w['rows']} | {w.get('reports', '')} | {w.get('payment_amount_sum', '')} |")
+          if qa.exists():
+              q = json.loads(qa.read_text())
+              print(f"\n**QA:** {'пройдено' if q['passed'] else 'НЕ пройдено'}\n")
+              for line in q["consistency_errors"] + q["regression_errors"]:
+                  print(f"- ❌ {line}")
+              for line in q.get("warnings", []):
+                  print(f"- ⚠️ {line}")
+          EOF

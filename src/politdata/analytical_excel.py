@@ -796,16 +796,50 @@ def _payment_batch_factory(
     return batches
 
 
+def _tap(frames: Iterable[pd.DataFrame], sink: dict) -> Iterator[pd.DataFrame]:
+    """Pass frames through unchanged while recording QA metrics into ``sink``."""
+
+    reports: set = set()
+    organizations: set = set()
+    rows = 0
+    amount = Decimal(0)
+    has_amount = False
+    for frame in frames:
+        rows += len(frame)
+        # Workbooks carry no report ID column everywhere; one report is one
+        # organization in one reporting period.
+        key = [column for column in ("organization_code", "report_year", "report_period") if column in frame.columns]
+        if len(key) == 3:
+            reports.update(frame[key].astype(str).itertuples(index=False, name=None))
+        if "organization_code" in frame.columns:
+            organizations.update(frame["organization_code"].dropna().astype(str))
+        if "payment_amount" in frame.columns:
+            has_amount = True
+            values = pd.to_numeric(frame["payment_amount"], errors="coerce").dropna()
+            amount += Decimal(str(round(float(values.sum()), 2)))
+        yield frame
+    sink.update({"rows": rows, "reports": len(reports), "organizations": len(organizations)})
+    if has_amount:
+        sink["payment_amount_sum"] = float(amount)
+
+
 def export_analytical_workbooks(
     *,
     enriched_root: Path,
     normalized_root: Path,
     output_dir: Path,
     progress: Callable[[str], None] | None = None,
+    metrics: dict | None = None,
 ) -> list[dict]:
-    """Create all 17 numbered single-sheet analytical workbooks."""
+    """Create all 17 numbered single-sheet analytical workbooks.
+
+    When ``metrics`` is a dict it receives, per file, the row count, the
+    number of distinct reports and organizations and (for payments) the sum
+    of ``payment_amount`` of exactly the rows written to the workbook.
+    """
 
     progress = progress or (lambda message: None)
+    metrics = metrics if metrics is not None else {}
     raw_context = pd.read_parquet(enriched_root / "reference" / "report_context.parquet")
     context = build_report_context(raw_context)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -824,7 +858,7 @@ def export_analytical_workbooks(
         party_path,
         "party_information",
         party_information.columns.tolist(),
-        [party_information],
+        _tap([party_information], metrics.setdefault(party_path.name, {})),
     )
     summary.append(
         {"file": party_path.name, "rows": rows, "columns": len(party_information.columns)}
@@ -838,7 +872,10 @@ def export_analytical_workbooks(
             columns = list(HELPER_COLUMNS)
         output_path = output_dir / f"{number}_{group}__{section}.xlsx"
         progress(f"writing {output_path.name}")
-        rows = _write_workbook(output_path, section, columns, batch_factory())
+        rows = _write_workbook(
+            output_path, section, columns,
+            _tap(batch_factory(), metrics.setdefault(output_path.name, {})),
+        )
         if rows != expected_rows:
             raise RuntimeError(f"Row-count mismatch while writing {output_path.name}")
         summary.append({"file": output_path.name, "rows": rows, "columns": len(columns)})
@@ -848,7 +885,10 @@ def export_analytical_workbooks(
         columns, expected_rows = _active_stream_columns(batch_factory)
         output_path = output_dir / f"{number}_payments__{payment_type}.xlsx"
         progress(f"writing {output_path.name}")
-        rows = _write_workbook(output_path, payment_type, columns, batch_factory())
+        rows = _write_workbook(
+            output_path, payment_type, columns,
+            _tap(batch_factory(), metrics.setdefault(output_path.name, {})),
+        )
         if rows != expected_rows:
             raise RuntimeError(f"Row-count mismatch while writing {output_path.name}")
         summary.append({"file": output_path.name, "rows": rows, "columns": len(columns)})
@@ -865,7 +905,7 @@ def export_analytical_workbooks(
         reporting_path,
         "reporting_organizations",
         reporting_matrix.columns.tolist(),
-        [reporting_matrix],
+        _tap([reporting_matrix], metrics.setdefault(reporting_path.name, {})),
     )
     summary.append(
         {

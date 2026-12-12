@@ -29,4 +29,4 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-politdata = ["schemas/*.json"]
+politdata = ["schemas/*.json", "config/*.json"]
