@@ -9,6 +9,7 @@ same code the project has always used.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gc
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .analytical_excel import export_analytical_workbooks
+from .finance_checks import run_finance_checks
 from .normalization.organizations import (
     ORGANIZATION_ADDRESS_SCHEMA,
     ORGANIZATION_HEAD_SCHEMA,
@@ -62,11 +64,22 @@ MAY_BE_EMPTY = {"properties/paper"}
 
 
 class _Collector:
-    """Collect per-report row lists into Arrow tables cast to the contract."""
+    """Stream per-report rows into one Parquet file per dataset.
 
-    def __init__(self, schemas):
+    Rows are cast to the versioned contract per report (the same conversion
+    the previous fragment writer used) and flushed to disk in batches, so
+    memory stays flat however large the registry grows.
+    """
+
+    BATCH_ROWS = 20_000
+
+    def __init__(self, schemas, root: Path):
         self.schemas = schemas
-        self.tables: dict[str, list[pa.Table]] = {}
+        self.root = root
+        self.buffers: dict[str, list[pa.Table]] = {}
+        self.buffered: dict[str, int] = {}
+        self.writers: dict[str, pq.ParquetWriter] = {}
+        self.counts: dict[str, int] = {}
 
     def add(self, output: str, rows: list[dict], *, schema: pa.Schema | None = None):
         if not rows:
@@ -74,15 +87,17 @@ class _Collector:
         if schema is not None:
             table = pa.Table.from_pylist(rows, schema=schema)
         else:
-            # Same conversion the previous fragment writer used: pandas
-            # inference per report, then a cast to the versioned contract.
             table = pa.Table.from_pandas(pd.DataFrame(rows), preserve_index=False)
-        self.tables.setdefault(output, []).append(self._conform(output, table))
+        table = self._conform(output, table)
+        self.buffers.setdefault(output, []).append(table)
+        self.buffered[output] = self.buffered.get(output, 0) + table.num_rows
+        if self.buffered[output] >= self.BATCH_ROWS:
+            self._flush(output)
 
     def _conform(self, output: str, table: pa.Table) -> pa.Table:
         schema = self.schemas.get(output)
         if schema is None:
-            return table
+            raise ValueError(f"No schema contract for {output}")
         extras = set(table.column_names) - set(schema.names)
         if extras:
             raise ValueError(f"{output}: fields outside the schema contract: {sorted(extras)}")
@@ -94,23 +109,30 @@ class _Collector:
         ]
         return pa.Table.from_arrays(arrays, schema=schema)
 
-    def write(self, root: Path, outputs) -> dict:
-        counts = {}
-        for output in outputs:
-            path = root / f"{output}.parquet"
+    def _writer(self, output: str) -> pq.ParquetWriter:
+        if output not in self.writers:
+            path = self.root / f"{output}.parquet"
             path.parent.mkdir(parents=True, exist_ok=True)
-            parts = self.tables.get(output, [])
-            schema = self.schemas.get(output) or (parts[0].schema if parts else None)
-            if schema is None:
-                raise RuntimeError(f"No rows and no schema contract for {output}")
-            if not parts and output not in MAY_BE_EMPTY:
+            self.writers[output] = pq.ParquetWriter(path, self.schemas[output], compression="zstd")
+        return self.writers[output]
+
+    def _flush(self, output: str):
+        parts = self.buffers.pop(output, [])
+        if parts:
+            table = pa.concat_tables(parts)
+            self._writer(output).write_table(table)
+            self.counts[output] = self.counts.get(output, 0) + table.num_rows
+        self.buffered[output] = 0
+
+    def close(self, outputs) -> dict:
+        for output in outputs:
+            self._flush(output)
+            if output not in self.counts and output not in MAY_BE_EMPTY:
                 # Allowed here (small test stores); the QA gate rejects an
                 # empty workbook before anything is published.
                 log.warning("Normalization produced no rows for %s", output)
-            table = pa.concat_tables(parts) if parts else schema.empty_table()
-            pq.write_table(table, path, compression="zstd")
-            counts[output] = table.num_rows
-        return counts
+            self._writer(output).close()
+        return {output: self.counts.get(output, 0) for output in outputs}
 
 
 def _context(row: dict, detail: dict) -> dict:
@@ -136,7 +158,7 @@ def _context(row: dict, detail: dict) -> dict:
 
 def normalize(store: RawStore, selection: Selection, normalized_root: Path) -> dict:
     schemas = load_normalized_schemas()
-    collector = _Collector(schemas)
+    collector = _Collector(schemas, normalized_root)
 
     cards_missing = []
     for organization_id in selection.organizations["organization_id"].astype(str):
@@ -223,7 +245,7 @@ def normalize(store: RawStore, selection: Selection, normalized_root: Path) -> d
         *(f"payments/{section}" for section in PAYMENT_PATHS),
         *SECTION_OUTPUTS.values(),
     ]
-    counts = collector.write(normalized_root, outputs)
+    counts = collector.close(outputs)
     return {"normalized_rows": counts, "raw_section_rows": raw_counts}
 
 
@@ -239,7 +261,11 @@ class BuildResult:
 
 
 def build(store: RawStore, workdir, *, require_complete_cycle: bool = True) -> BuildResult:
-    """Rebuild everything into ``workdir``; returns the 17 workbooks + metrics."""
+    """Rebuild everything into ``workdir``; returns the 17 workbooks + metrics.
+
+    The store's raw payloads are released after normalization to keep the
+    peak memory down, so the store cannot be used again afterwards.
+    """
 
     started = time.monotonic()
     if require_complete_cycle and not store.state.get("last_complete_cycle"):
@@ -266,6 +292,13 @@ def build(store: RawStore, workdir, *, require_complete_cycle: bool = True) -> B
 
         normalization = normalize(store, selection, normalized_root)
         log.info("Normalized in %.0fs", time.monotonic() - started)
+        ingest_cycle = store.state.get("last_complete_cycle")
+        # The raw payloads are not needed any more; enrichment needs the memory.
+        for table in store.tables.values():
+            table.clear()
+        gc.collect()
+        finance = run_finance_checks(normalized_root, selection.instances)
+        log.info("Finance checks done in %.0fs", time.monotonic() - started)
         processed = rebuild_processed_analytics(
             normalized_root, interim_root, processed_root,
             overwrite=True, enforce_regression_baseline=False,
@@ -284,12 +317,13 @@ def build(store: RawStore, workdir, *, require_complete_cycle: bool = True) -> B
 
         summary = {
             "schema_version": 1,
-            "ingest_cycle": store.state.get("last_complete_cycle"),
+            "ingest_cycle": ingest_cycle,
             "organizations": len(selection.organizations),
             "report_instances": len(selection.instances),
             "analysed_reports": len(selection.analysis),
             "analysed_report_ids_sha256": _ids_hash(selection.analysis["analysis_selected_report_id"]),
             "invalid_overrides": selection.invalid_overrides.to_dict("records"),
+            "source_discrepancies": selection.source_discrepancies,
             "payment_identity_mismatches": int(
                 processed["qa"]["payment_reference_identity"]["mismatches"].sum()
             ),
@@ -297,6 +331,7 @@ def build(store: RawStore, workdir, *, require_complete_cycle: bool = True) -> B
                 item["file"]: {**item, **workbook_metrics.get(item["file"], {})} for item in workbooks
             },
             **normalization,
+            "finance_checks": finance,
             "build_seconds": round(time.monotonic() - started),
         }
         (outputs_dir / "build_summary.json").write_text(

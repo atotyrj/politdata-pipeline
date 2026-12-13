@@ -80,13 +80,79 @@ def check_consistency(summary: dict) -> list[str]:
     return errors
 
 
-def warnings_for(summary: dict) -> list[str]:
+FINANCE_LABELS = {
+    "balance_continuity": "closing balance differs from the next quarter's opening balance",
+    "account_identity": "opening + income - spent differs from closing balance",
+    "payments_vs_accounts.incoming": "listed incoming payments differ from account income",
+    "payments_vs_accounts.outgoing": "listed outgoing payments differ from account spending",
+}
+FINANCE_JUMP = 0.02  # absolute increase of a break rate that deserves a warning
+
+
+def _finance_rates(checks: dict | None) -> dict:
+    if not checks:
+        return {}
+    rates = {
+        "balance_continuity": checks["balance_continuity"],
+        "account_identity": checks["account_identity"],
+        "payments_vs_accounts.incoming": checks["payments_vs_accounts"]["incoming"],
+        "payments_vs_accounts.outgoing": checks["payments_vs_accounts"]["outgoing"],
+    }
+    return {name: item for name, item in rates.items()}
+
+
+def finance_warnings(checks: dict | None, previous: dict | None) -> list[str]:
+    current, before = _finance_rates(checks), _finance_rates(previous)
+    warnings = []
+    for name, item in current.items():
+        old = before.get(name)
+        if old is not None and item["break_rate"] > old["break_rate"] + FINANCE_JUMP:
+            warnings.append(
+                f"Finance: {FINANCE_LABELS[name]} - break rate rose from "
+                f"{old['break_rate']:.1%} to {item['break_rate']:.1%} ({item['breaks']} cases)"
+            )
+    return warnings
+
+
+def audit_warnings(audit: dict | None) -> list[str]:
+    if audit is None:
+        return ["Independent sample audit did not run"]
+    if audit.get("error"):
+        return [f"Independent sample audit failed: {audit['error']}"]
+    if not audit["mismatches"]:
+        return []
+    examples = "; ".join(
+        f"{item['organization_code']} {item['report_year']} {item['report_period']} {item['workbook']}: "
+        f"API {item['expected']} vs published {item['published']}"
+        for item in audit["mismatch_examples"][:5]
+    )
+    return [
+        f"Independent sample audit: {audit['mismatches']} mismatches in {audit['reports_checked']} "
+        f"reports of {audit['organizations_sampled']} organizations, e.g. {examples}"
+    ]
+
+
+def warnings_for(summary: dict, previous_finance: dict | None = None) -> list[str]:
     warnings = []
     if summary.get("invalid_overrides"):
         warnings.append(
             "Manual analysis overrides no longer apply (official selection used instead): "
             f"{summary['invalid_overrides']}"
         )
+    source = summary.get("source_discrepancies") or {}
+    mismatches = source.get("report_list_count_mismatches") or []
+    if mismatches:
+        missing = sum(item["declared_reports"] - item["listed_reports"] for item in mismatches)
+        names = ", ".join(f"{item['organization_name']} ({item['organization_code']})" for item in mismatches[:10])
+        warnings.append(
+            f"API declares {missing} more reports than it lists for {len(mismatches)} organizations "
+            f"(not retrievable from the source): {names}"
+        )
+    unsigned = source.get("unsigned_only_periods") or []
+    if unsigned:
+        periods = ", ".join(f"{item['organization_id']} {item['year']} Q{item['quarter']}" for item in unsigned[:10])
+        warnings.append(f"{len(unsigned)} periods have only unsigned reports and are not analysed: {periods}")
+    warnings += finance_warnings(summary.get("finance_checks"), previous_finance)
     if summary.get("payment_identity_mismatches"):
         warnings.append(f"Payment reference identity mismatches: {summary['payment_identity_mismatches']}")
     return warnings
@@ -115,14 +181,21 @@ def check_regression(summary: dict, previous: dict | None, *, max_drop: float) -
     return errors
 
 
-def evaluate(summary: dict, previous: dict | None, *, max_drop: float = 0.02) -> dict:
+def evaluate(summary: dict, previous: dict | None, *, max_drop: float = 0.02, audit=False) -> dict:
+    """``audit``: the audit report dict, None if it did not run, False to skip."""
+
     consistency = check_consistency(summary)
     regression = check_regression(summary, previous, max_drop=max_drop)
+    warnings = warnings_for(summary, (previous or {}).get("finance_checks"))
+    if audit is not False:
+        warnings += audit_warnings(audit)
     return {
         "passed": not consistency and not regression,
         "consistency_errors": consistency,
         "regression_errors": regression,
-        "warnings": warnings_for(summary),
+        "warnings": warnings,
+        "finance": {name: item["break_rate"] for name, item in _finance_rates(summary.get("finance_checks")).items()},
+        "audit": None if not audit else {k: v for k, v in audit.items() if k != "mismatch_examples"},
         "compared_with": (previous or {}).get("release_tag"),
         "max_drop": max_drop,
     }

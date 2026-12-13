@@ -56,6 +56,7 @@ class Selection:
     details: pd.DataFrame  # one row per analysed report, with context columns
     fingerprints: dict  # report_id -> detail_fingerprint
     missing_lists: list  # organizations without a stored report list
+    source_discrepancies: dict  # what the source itself leaves out (QA warnings)
 
 
 def organizations_from_store(store) -> pd.DataFrame:
@@ -70,6 +71,7 @@ def select_reports(store, organizations: pd.DataFrame | None = None) -> Selectio
     if organizations is None:
         organizations = organizations_from_store(store)
     frames, fingerprints, missing = [], {}, []
+    count_mismatches, without_reports = [], 0
     for row in organizations.to_dict("records"):
         record = store.get("report_lists", row["organization_id"])
         if record is None:
@@ -77,6 +79,17 @@ def select_reports(store, organizations: pd.DataFrame | None = None) -> Selectio
             continue
         snapshot = record.json()
         reports = snapshot.get("reports") or []
+        metadata = snapshot.get("fetch_metadata") or {}
+        if metadata.get("count_mismatch"):
+            count_mismatches.append({
+                "organization_id": row["organization_id"],
+                "organization_code": row.get("code"),
+                "organization_name": row.get("name"),
+                "declared_reports": metadata.get("declared_count"),
+                "listed_reports": metadata.get("fetched_count"),
+            })
+        if not reports:
+            without_reports += 1
         for report in reports:
             fingerprints[str(report["id"])] = detail_fingerprint(report)
         if reports:
@@ -91,6 +104,15 @@ def select_reports(store, organizations: pd.DataFrame | None = None) -> Selectio
     instances, profile = select_official_reports(all_reports)
     analysis, invalid = merge_analysis_overrides(instances, load_overrides())
     details = analysis_detail_manifest(instances, analysis)
+    unsigned_only = instances.loc[
+        instances["selection_status"] == "no_signed",
+        ["organization_id", "year", "quarter", "period_type", "report_id", "created_date"],
+    ]
+    source_discrepancies = {
+        "organizations_without_reports": without_reports,
+        "report_list_count_mismatches": count_mismatches,
+        "unsigned_only_periods": unsigned_only.astype(str).to_dict("records"),
+    }
     return Selection(
         organizations=organizations,
         instances=instances,
@@ -100,4 +122,5 @@ def select_reports(store, organizations: pd.DataFrame | None = None) -> Selectio
         details=details,
         fingerprints=fingerprints,
         missing_lists=missing,
+        source_discrepancies=source_discrepancies,
     )

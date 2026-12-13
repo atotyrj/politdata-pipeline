@@ -4,6 +4,7 @@
     ingest        refresh the raw store from the PolitData API (resumable)
     save-raw      upload the raw store back to the ``raw-store`` release
     build         full rebuild raw -> 17 workbooks + build_summary.json
+    audit         re-download a random sample from the API and compare with the workbooks
     gate          QA gate against the previously published build
     publish       publish a gated build as the new "latest" release
 """
@@ -80,7 +81,9 @@ def cmd_gate(args):
         previous = json.loads(Path(args.previous).read_text(encoding="utf-8"))
     elif args.repository:
         previous = _github(args).previous_summary()
-    report = evaluate(summary, previous, max_drop=args.max_drop)
+    audit_path = outputs / "audit_report.json"
+    audit = json.loads(audit_path.read_text(encoding="utf-8")) if audit_path.exists() else None
+    report = evaluate(summary, previous, max_drop=args.max_drop, audit=False if args.no_audit else audit)
     if args.allow_drop and not report["consistency_errors"]:
         report["regression_override"] = args.allow_drop
         report["passed"] = True
@@ -88,6 +91,19 @@ def cmd_gate(args):
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if not report["passed"]:
         sys.exit(1)
+
+
+def cmd_audit(args):
+    from .audit import run_audit
+    from .github import write_json
+
+    outputs = Path(args.workdir) / "build" / "outputs"
+    try:
+        report = run_audit(outputs, sample=args.sample, seed=args.seed)
+    except Exception as error:  # the audit must never block a release on its own
+        report = {"error": f"{type(error).__name__}: {error}"}
+    write_json(outputs / "audit_report.json", report)
+    print(json.dumps({k: v for k, v in report.items() if k != "mismatch_examples"}, ensure_ascii=False, indent=2))
 
 
 def cmd_publish(args):
@@ -153,8 +169,13 @@ def main(argv=None):
     gate.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
     gate.add_argument("--previous", help="local build_summary.json to compare with instead of GitHub")
     gate.add_argument("--max-drop", type=float, default=0.02)
+    gate.add_argument("--no-audit", action="store_true", help="do not expect audit_report.json")
     gate.add_argument("--allow-drop", metavar="REASON",
                       help="publish despite a regression; the reason is recorded in the release")
+
+    audit = add("audit", cmd_audit, workdir=True)
+    audit.add_argument("--sample", type=int, default=200, help="organizations to re-download and compare")
+    audit.add_argument("--seed", help="sample seed (default: today's date)")
 
     publish = add("publish", cmd_publish, workdir=True, repository=True)
     publish.add_argument("--tag")

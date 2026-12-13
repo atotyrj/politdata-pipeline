@@ -81,11 +81,13 @@ class Source:
 
     # -- endpoints ---------------------------------------------------------
 
-    def _pages(self, path: str, *, order=None):
+    def _pages(self, path: str, *, order):
         """Yield (rows, declared_count) for every page of a list endpoint.
 
-        Stops on a short page instead of trusting the declared count, which
-        PolitData does not always honour.
+        PolitData counts records it does not return (hidden reports), so a
+        short page does not mean the end of the list.  Paging continues until
+        the declared count is covered or a page comes back empty.  An explicit
+        order keeps the pages deterministic.
         """
 
         for page in range(1, MAX_PAGES + 1):
@@ -94,7 +96,7 @@ class Source:
                 path,
                 json_body={
                     "filters": {},
-                    "order": order or {},
+                    "order": order,
                     "pager": {"page": page, "size": PAGE_SIZE},
                 },
             )
@@ -102,14 +104,15 @@ class Source:
             if not isinstance(results, dict) or not isinstance(results.get("list"), list):
                 raise SourceError(f"Unexpected list payload for {path}")
             rows = results["list"]
-            yield rows, results.get("count")
-            if len(rows) < PAGE_SIZE:
+            declared = results.get("count")
+            yield rows, declared
+            if not rows or not isinstance(declared, int) or page * PAGE_SIZE >= declared:
                 return
         raise SourceError(f"More than {MAX_PAGES} pages for {path}")
 
     def parties(self) -> list[dict]:
         rows, counts = [], []
-        for page_rows, count in self._pages("/parties"):
+        for page_rows, count in self._pages("/parties", order={"created_at": "asc"}):
             rows.extend(page_rows)
             counts.append(count)
         ids = [row.get("id") for row in rows]
@@ -130,7 +133,9 @@ class Source:
         """All reports of one organization plus fetch metadata."""
 
         rows, counts = [], []
-        for page_rows, count in self._pages(f"/party/{organization_id}/reports"):
+        for page_rows, count in self._pages(
+            f"/party/{organization_id}/reports", order={"created_date": "asc"}
+        ):
             rows.extend(page_rows)
             counts.append(count)
         unique, seen, duplicates = [], set(), []
