@@ -125,9 +125,11 @@ jobs:
           if qa.exists():
               q = json.loads(qa.read_text())
               print(f"\n**QA:** {'пройдено' if q['passed'] else 'НЕ пройдено'}\n")
-              if q.get("audit"):
-                  a = q["audit"]
-                  print(f"Вибірковий аудит: {a.get('organizations_sampled')} організацій, {a.get('reports_checked')} звітів, розбіжностей: {a.get('mismatches')}\n")
+              a = q.get("audit")
+              if a and "error" not in a:
+                  print(f"Вибірковий аудит: {a['organizations_sampled']} організацій, {a['reports_checked']} звітів, {a['rows_expected']} рядків, розбіжностей: {a['mismatches']}\n")
+              else:
+                  print("Вибірковий аудит: не виконано (див. попередження)\n")
               if q.get("finance"):
                   print("Фінансові розриви (частка): " + ", ".join(f"{k} {v:.1%}" for k, v in q["finance"].items()) + "\n")
               for line in q["consistency_errors"] + q["regression_errors"]:

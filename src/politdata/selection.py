@@ -107,7 +107,13 @@ def select_reports(store, organizations: pd.DataFrame | None = None) -> Selectio
     unsigned_only = instances.loc[
         instances["selection_status"] == "no_signed",
         ["organization_id", "year", "quarter", "period_type", "report_id", "created_date"],
-    ]
+    ].merge(
+        organizations[["organization_id", "code", "name"]].rename(
+            columns={"code": "organization_code", "name": "organization_name"}
+        ),
+        on="organization_id",
+        how="left",
+    )
     source_discrepancies = {
         "organizations_without_reports": without_reports,
         "report_list_count_mismatches": count_mismatches,

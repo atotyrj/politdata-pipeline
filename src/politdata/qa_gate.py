@@ -150,7 +150,11 @@ def warnings_for(summary: dict, previous_finance: dict | None = None) -> list[st
         )
     unsigned = source.get("unsigned_only_periods") or []
     if unsigned:
-        periods = ", ".join(f"{item['organization_id']} {item['year']} Q{item['quarter']}" for item in unsigned[:10])
+        periods = ", ".join(
+            f"{item.get('organization_name') or item['organization_id']} ({item.get('organization_code')}) "
+            f"{item['year']} Q{item['quarter']}"
+            for item in unsigned[:10]
+        )
         warnings.append(f"{len(unsigned)} periods have only unsigned reports and are not analysed: {periods}")
     warnings += finance_warnings(summary.get("finance_checks"), previous_finance)
     if summary.get("payment_identity_mismatches"):
