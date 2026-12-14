@@ -2,8 +2,8 @@ name: PolitData update
 
 on:
   schedule:
-    - cron: "37 3 * * 1"
-      timezone: "Europe/Kyiv"
+    # Mondays 01:37 UTC = 03:37 Kyiv in winter, 04:37 in summer.
+    - cron: "37 1 * * 1"
   workflow_dispatch:
     inputs:
       publish:

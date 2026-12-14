@@ -1,0 +1,33 @@
+name: Data freshness check
+
+# Fails (and so emails the repository's notification recipients) when no data
+# release has been published for more than 8 days, e.g. because a scheduled
+# update never started or kept failing.
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Latest data release is at most 8 days old
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAX_AGE_DAYS: "8"
+        run: |
+          published=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .published_at)
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          age=$(( ( $(date -u +%s) - $(date -u -d "$published" +%s) ) / 86400 ))
+          echo "Latest release $tag published $published ($age days ago)"
+          echo "Остання публікація: **$tag**, $published ($age дн. тому)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$age" -gt "$MAX_AGE_DAYS" ]; then
+            echo "::error::No data release for $age days (limit $MAX_AGE_DAYS). Check the PolitData update workflow."
+            exit 1
+          fi
