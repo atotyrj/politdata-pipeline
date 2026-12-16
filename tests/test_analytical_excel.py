@@ -122,7 +122,13 @@ def test_payment_uses_clean_values_and_analytical_section_and_types():
         analytical_payment_type="outgoing_expenses",
     )
 
-    assert result.loc[0, "payer_name"] == "Платник"
+    assert result.loc[0, "payer_name"] == "ПЛАТНИК"
+    assert result.loc[0, "payer_name_cleaned"] == "Платник"
+    assert result.loc[0, "receiver_name"] == "ОСЕРЕДОК"
+    assert result.loc[0, "receiver_name_cleaned"] == "Осередок"
+    columns = list(result.columns)
+    assert columns.index("payer_name_cleaned") == columns.index("payer_name") + 1
+    assert columns.index("receiver_name_cleaned") == columns.index("receiver_name") + 1
     assert result.loc[0, "payer_type"] == "Фізична особа"
     assert result.loc[0, "receiver_type"] == "internal_party_transfer"
     assert (

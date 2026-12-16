@@ -342,3 +342,40 @@ def test_donor_cleaning_keeps_surnames_and_group_labels():
 def test_plain_physical_person_label_is_kept_outside_donor_names():
     # Receivers and heads keep the previous cleaning rules.
     assert normalize_person_name("Фізична Особа Шалімов Ігор Володимирович", "Фізична особа") == "Фізична Особа Шалімов Ігор Володимирович"
+
+
+# -- legal entity names -------------------------------------------------------
+
+from politdata.normalization.payments import normalize_counterparty_name, normalize_legal_name
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Товариство з обмеженою відповідальністю «Ромашка»", 'ТОВ "РОМАШКА"'),
+        ('ТОВ "Ромашка"', 'ТОВ "РОМАШКА"'),
+        ("ТОВ ''РОМАШКА''", 'ТОВ "РОМАШКА"'),
+        ('ТОВ " Ромашка "', 'ТОВ "РОМАШКА"'),
+        ('ТОВ""РОМАШКА""', 'ТОВ "РОМАШКА"'),
+        ("РОМАШКА, ТОВ", "ТОВ РОМАШКА"),
+        ("ПОЛIТИЧНА ПАРТIЯ ЄВРОПЕЙСЬКА СОЛIДАРНIСТЬ", "ПП ЄВРОПЕЙСЬКА СОЛІДАРНІСТЬ"),
+        ('Політична партія "Слуга народу"', 'ПП "СЛУГА НАРОДУ"'),
+        ('Приватне акціонерне товариство "Київстар"', 'ПРАТ "КИЇВСТАР"'),
+        ('АТ, "КИЇВСТАР"', 'АТ "КИЇВСТАР"'),
+        ("Івано - Франківськгаз.", "ІВАНО-ФРАНКІВСЬКГАЗ"),
+        ('ТОВ "Кам’янське"', 'ТОВ "КАМ\'ЯНСЬКЕ"'),
+        ("Відділення Тернопільське No3", "ВІДДІЛЕННЯ ТЕРНОПІЛЬСЬКЕ №3"),
+        ('Приватне підприємство "Медіацентр "Народна Воля""', 'ПП "МЕДІАЦЕНТР "НАРОДНА ВОЛЯ""'),
+        ("NOKIA SOLUTIONS", "NOKIA SOLUTIONS"),
+    ],
+)
+def test_legal_names(raw, expected):
+    assert normalize_legal_name(raw) == expected
+
+
+def test_counterparty_name_routes_by_type():
+    assert normalize_counterparty_name('тов "ромашка"', "Юридична особа") == 'ТОВ "РОМАШКА"'
+    # A sole proprietor filed as a legal entity is still cleaned as a person.
+    assert normalize_counterparty_name("ФОП Карнаушенко М. В.", "Юридична особа") == "Карнаушенко М. В."
+    assert normalize_counterparty_name("ІВАНОВ ІВАН", "Фізична особа") == "Іванов Іван"
+    assert normalize_counterparty_name("Щось", None) == "Щось"

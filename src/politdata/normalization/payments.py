@@ -417,6 +417,133 @@ def _looks_like_person_name(text: str) -> bool:
     return not any(token.casefold() in LEGAL_ENTITY_TOKENS for token in tokens)
 
 
+# -- legal entity names ---------------------------------------------------------
+
+_LETTER = r"[^\W\d_]"
+_CYRILLIC_RE = re.compile(r"[А-Яа-яІіЇїЄєҐґ]")
+_LATIN_LOOKALIKES = str.maketrans(
+    {
+        "A": "А", "B": "В", "C": "С", "E": "Е", "H": "Н", "I": "І", "K": "К",
+        "M": "М", "O": "О", "P": "Р", "T": "Т", "X": "Х", "Y": "У",
+        "a": "а", "c": "с", "e": "е", "i": "і", "o": "о", "p": "р", "x": "х", "y": "у",
+    }
+)
+# Longest first, so "приватне акціонерне товариство" wins over "акціонерне товариство".
+LEGAL_FORMS = (
+    ("товариство з обмеженою відповідальністю", "ТОВ"),
+    ("товариство з додатковою відповідальністю", "ТДВ"),
+    ("приватне акціонерне товариство", "ПРАТ"),
+    ("публічне акціонерне товариство", "ПАТ"),
+    ("акціонерне товариство", "АТ"),
+    ("комунальне некомерційне підприємство", "КНП"),
+    ("комунальне підприємство", "КП"),
+    ("державне підприємство", "ДП"),
+    ("приватне підприємство", "ПП"),
+    ("політична партія", "ПП"),
+    ("громадська організація", "ГО"),
+    ("благодійна організація", "БО"),
+    ("фермерське господарство", "ФГ"),
+)
+_LEGAL_FORM_RES = tuple(
+    (
+        re.compile(
+            rf"(?<!{_LETTER})" + r"\s+".join(map(re.escape, words.split())) + rf"(?!{_LETTER})",
+            flags=re.I,
+        ),
+        abbreviation,
+    )
+    for words, abbreviation in LEGAL_FORMS
+)
+_FORM_ABBREVIATIONS = "|".join(sorted({abbr for _, abbr in LEGAL_FORMS}, key=len, reverse=True))
+_TRAILING_FORM_RE = re.compile(rf"^(?P<name>.+?)[\s,]+(?P<form>{_FORM_ABBREVIATIONS})$")
+_LEADING_FORM_RE = re.compile(rf"^(?:{_FORM_ABBREVIATIONS})(?!{_LETTER})")
+_APOSTROPHE_RE = re.compile(rf"(?<={_LETTER})['’‘`ʼ](?={_LETTER})")
+_QUOTE_RE = re.compile(r"[«»“”„‟\"]+|'{2,}|['’‘`]")
+
+
+def _fix_lookalikes(text: str) -> str:
+    """Latin letters that look Cyrillic, inside words that are Cyrillic."""
+
+    return " ".join(
+        word.translate(_LATIN_LOOKALIKES) if _CYRILLIC_RE.search(word) else word
+        for word in text.split(" ")
+    )
+
+
+_NUMBER_SIGN_RE = re.compile(r"(?<![A-Za-z])No\.?\s*(?=\d)")
+
+
+def _unify_quotes(text: str) -> str:
+    # An apostrophe between letters stays an apostrophe (КАМ'ЯНСЬКЕ).
+    text = _APOSTROPHE_RE.sub("\u0000", text)
+    single = re.sub(r"'{2}", '"', text)
+    single = re.sub(r"[«»“”„‟\"'’‘`]", '"', single)
+    collapsed = re.sub(r'"+', '"', single)
+    # Collapse doubled quotes only where that keeps them paired, so that
+    # nested ones ("МЕДІАЦЕНТР "НАРОДНА ВОЛЯ"") survive.
+    text = collapsed if collapsed.count('"') % 2 == 0 or single.count('"') % 2 else single
+    text = text.replace("\u0000", "'")
+    parts = text.split('"')
+    if len(parts) % 2 == 0 or '""' in text:
+        # Unpaired or nested quotes: only part a quote glued to a word.
+        return re.sub(rf'(?<={_LETTER})"(?={_LETTER})', ' "', text)
+    pieces = []
+    for index, part in enumerate(parts):
+        part = part.strip()
+        if index % 2:
+            pieces.append(f'"{part}"')
+        elif part:
+            pieces.append(part)
+    return " ".join(pieces)
+
+
+def normalize_legal_name(value: Any) -> str | None:
+    """Spelling clean-up of a legal entity's name; the words stay as written.
+
+    Upper case, one kind of quotes, Cyrillic letters in place of Latin
+    look-alikes, abbreviated legal forms (ТОВ, ПРАТ, ПП ...) moved to the
+    front, tidy hyphens and punctuation.
+    """
+
+    text = clean_text(value)
+    if text is None:
+        return None
+    text = _NUMBER_SIGN_RE.sub("№", text)  # NFKC turned "№" into "No"
+    text = _fix_lookalikes(text)
+    for pattern, abbreviation in _LEGAL_FORM_RES:
+        text = pattern.sub(abbreviation, text)
+    text = text.upper()
+    text = _unify_quotes(text)
+    text = re.sub(rf"(?<={_LETTER})\s*[-–—]\s*(?={_LETTER})", "-", text)
+    text = re.sub(r"\s+([,.;:)])", r"\1", text)
+    text = re.sub(r"\(\s+", "(", text)
+    text = re.sub(r"[\s.,;:]+$", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(rf"^({_FORM_ABBREVIATIONS}),\s*", r"\1 ", text)
+    match = _TRAILING_FORM_RE.match(text)
+    if match and not _LEADING_FORM_RE.match(match["name"]):
+        text = f"{match['form']} {match['name']}"
+    return text or None
+
+
+def normalize_counterparty_name(
+    value: Any,
+    counterparty_type: str | None,
+    *,
+    donor: bool = False,
+) -> str | None:
+    """Person names get the person rules; legal entities the legal rules.
+
+    A "legal entity" whose name is really a sole proprietor's (an explicit
+    FOP label on a personal name) is cleaned as a person, as before.
+    """
+
+    person = normalize_person_name(value, counterparty_type, donor=donor)
+    if counterparty_type == "Юридична особа" and person == clean_text(value):
+        return normalize_legal_name(value)
+    return person
+
+
 def normalize_person_name(
     value: Any,
     counterparty_type: str | None = None,
@@ -1438,7 +1565,7 @@ def normalize_payment_row(
             ),
 
         "payer_name_normalized":
-            normalize_person_name(
+            normalize_counterparty_name(
                 row.get(
                     "payer_name"
                 ),
@@ -1660,7 +1787,7 @@ def normalize_payment_row(
             ),
 
         "receiver_name_normalized":
-            normalize_person_name(
+            normalize_counterparty_name(
                 row.get(
                     "receiver_name"
                 ),
