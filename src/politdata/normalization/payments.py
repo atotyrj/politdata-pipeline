@@ -256,6 +256,53 @@ LATIN_HOMOGLYPHS = str.maketrans(
 )
 
 
+# Words of the labels, tolerant of the typos seen in real filings:
+# "фізина", "фзична", "фізчна", "фізічна"; "особла", "соба", "осба", "особі";
+# "підриємець", "падприємець", "відприємець", "підприємец".
+_PHYSICAL = r"ф[іi]?з[іиi]?ч?н(?:а|о|ій|ою)"
+_PERSON = r"(?:о?со?(?:бо)?бл?(?:а|о|і|ою)|ос\.)"
+# Person forms only (-ець, -ця), never "підприємство".
+_ENTREPRENEUR = r"[пв][іiа]?д?п?р[иі]?[єе]м(?:е?ць|ець|ец|ця|ниця|цем|ця)"
+
+DONOR_FOP_LABEL = rf"""
+    (?<![^\W\d_])
+    (?:
+        ф\.?\s*о\.?\s*[\-–]?\s*п\.?                      # ФОП, Ф.О.П., ФО-П
+        |
+        спд(?:\s*[\-–]?\s*фоп?)?                          # СПД, СПД ФО
+        |
+        суб.?[єе]кт\w*\s+підприємницьк\w*\s+діяльн\w*
+        |
+        приватн\w*\s+(?:{_PERSON}\s*[\-–—]?\s*)?{_ENTREPRENEUR}   # приватний підприємець
+        |
+        {_PHYSICAL}\s+{_PERSON}(?:\s*[\-–—]?\s*{_ENTREPRENEUR})?  # фізична особа(-підприємець)
+        |
+        громадян(?:ин|ка)(?:\s+україни)?
+    )
+    (?![^\W\d_])
+"""
+
+
+DONOR_ROLE_LABEL = r"""
+    (?:
+        при[іи]?ватн\w*\s+нотаріус\w*
+        (?:\s+київ\.?\s*міськ\.?\s*нот\.?\s*округ\w*)?
+        |
+        нотаріус\w*
+        |
+        адвокат\w*
+        |
+        приватн\w*\s+виконав\w*
+        |
+        виконавч\w*\s+округ\w*(?:\s+[^\W\d_]+\.?){0,4}         # "... виконавчий округ Харківської області"
+        |
+        (?:[^\W\d_]+\.?\s+){0,2}нотаріальн\w*\s+округ\w*      # "Київського міського нотаріального округу"
+        |
+        пн\s+км[нп]о                                          # ПН КМНО
+    )
+"""
+
+
 FOP_LABEL = r"""
     (?<![^\W\d_])
     (?:
@@ -284,21 +331,32 @@ PERSON_ROLE_LABEL = r"""
 EDGE_PUNCTUATION = r'[\s"«»„“”(),;:–—-]*'
 
 
-FOP_LABEL_RE = re.compile(
-    FOP_LABEL,
-    flags=re.I | re.X,
+def _label_patterns(fop_label: str, role_label: str):
+    return (
+        re.compile(fop_label, flags=re.I | re.X),
+        re.compile(
+            rf"^\s*{EDGE_PUNCTUATION}(?:{fop_label}|{role_label}){EDGE_PUNCTUATION}",
+            flags=re.I | re.X,
+        ),
+        re.compile(
+            rf"{EDGE_PUNCTUATION}(?:{fop_label}|{role_label}){EDGE_PUNCTUATION}$",
+            flags=re.I | re.X,
+        ),
+    )
+
+
+# Labels for every counterparty name.
+FOP_LABEL_RE, PERSON_PREFIX_LABEL_RE, PERSON_SUFFIX_LABEL_RE = _label_patterns(
+    FOP_LABEL, PERSON_ROLE_LABEL
 )
-
-
-PERSON_PREFIX_LABEL_RE = re.compile(
-    rf"^\s*{EDGE_PUNCTUATION}(?:{FOP_LABEL}|{PERSON_ROLE_LABEL}){EDGE_PUNCTUATION}",
-    flags=re.I | re.X,
+# Wider, typo-tolerant labels for donors (payers of incoming payments).
+DONOR_LABEL_RE, DONOR_PREFIX_LABEL_RE, DONOR_SUFFIX_LABEL_RE = _label_patterns(
+    DONOR_FOP_LABEL, DONOR_ROLE_LABEL
 )
-
-
-PERSON_SUFFIX_LABEL_RE = re.compile(
-    rf"{EDGE_PUNCTUATION}(?:{FOP_LABEL}|{PERSON_ROLE_LABEL}){EDGE_PUNCTUATION}$",
-    flags=re.I | re.X,
+# "Фізична особа підприємецьСавчин": the label glued to the surname.
+DONOR_GLUED_PREFIX_RE = re.compile(
+    rf"^\s*{_PHYSICAL}\s+{_PERSON}\s*[\-–—]?\s*{_ENTREPRENEUR}(?=[^\W\d_]{{2,}})",
+    flags=re.I,
 )
 
 
@@ -333,13 +391,17 @@ def _strip_outer_person_punctuation(text: str) -> str:
     return text
 
 
-def _strip_person_edge_labels(text: str) -> str:
+def _strip_person_edge_labels(text: str, *, donor: bool = False) -> str:
     """Remove repeated FOP/professional labels only at the string edges."""
 
+    prefix = DONOR_PREFIX_LABEL_RE if donor else PERSON_PREFIX_LABEL_RE
+    suffix = DONOR_SUFFIX_LABEL_RE if donor else PERSON_SUFFIX_LABEL_RE
     text = _strip_outer_person_punctuation(text)
+    if donor:
+        text = DONOR_GLUED_PREFIX_RE.sub("", text)
     while True:
-        cleaned = PERSON_PREFIX_LABEL_RE.sub("", text)
-        cleaned = PERSON_SUFFIX_LABEL_RE.sub("", cleaned)
+        cleaned = prefix.sub("", text)
+        cleaned = suffix.sub("", cleaned)
         cleaned = _strip_outer_person_punctuation(cleaned)
         if cleaned == text:
             return cleaned
@@ -358,7 +420,16 @@ def _looks_like_person_name(text: str) -> bool:
 def normalize_person_name(
     value: Any,
     counterparty_type: str | None = None,
+    *,
+    donor: bool = False,
 ) -> str | None:
+    """Clean a personal name.
+
+    ``donor=True`` (payers of incoming payments) also removes the plain
+    "фізична особа" label, typo variants of the FOP label, "СПД",
+    "приватний підприємець", "громадянин України" and enforcement-officer
+    and notary-district labels.
+    """
 
     text = clean_text(value)
 
@@ -366,7 +437,7 @@ def normalize_person_name(
         return None
 
     is_person = counterparty_type == "Фізична особа"
-    has_fop_label = FOP_LABEL_RE.search(text) is not None
+    has_fop_label = (DONOR_LABEL_RE if donor else FOP_LABEL_RE).search(text) is not None
 
     # Source type is occasionally wrong for a sole proprietor.  Clean an
     # explicit FOP label only when the remainder is plausibly a personal name;
@@ -375,7 +446,10 @@ def normalize_person_name(
         return text
 
     text = APOSTROPHE_BETWEEN_LETTERS_RE.sub("'", text)
-    cleaned = _strip_person_edge_labels(text)
+    cleaned = _strip_person_edge_labels(text, donor=donor)
+    if not cleaned:
+        # Nothing but a label ("Фізична особа"): keep it as written.
+        cleaned = _strip_outer_person_punctuation(text)
     if not is_person and not _looks_like_person_name(cleaned):
         return text
     text = cleaned
@@ -1369,6 +1443,7 @@ def normalize_payment_row(
                     "payer_name"
                 ),
                 payer_type,
+                donor=direction == "incoming",
             ),
 
         "payer_code_raw":
